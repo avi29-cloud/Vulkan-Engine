@@ -1,0 +1,91 @@
+#version 450
+
+// Integrate one particle per invocation using contacts from its 27 adjacent
+// cells, then write the updated state into the other ping-pong buffer.
+layout(local_size_x = 128) in;
+// ---- shared by all particle compute kernels (inlined via #include-free copy) ----
+struct Particle { vec4 pos; vec4 vel; };          // 32 bytes, std430
+
+layout(push_constant) uniform Params {
+    float dt;          // time step (s)
+    uint  count;       // number of particles N
+    uint  cells;       // grid cells per axis
+    uint  padded;      // cells^3 rounded up to a multiple of 1024
+    float radius;      // particle radius r
+    float cellSize;    // grid cell edge (>= 2r)
+    float halfBox;     // half edge of the cubic domain
+    float stiffness;   // contact spring k
+    float damping;     // contact damper c
+    float gravity;     // g (acts along -z)
+    float restitution; // wall bounce factor
+    uint  scanMode;    // 0: scan cellStart + write block sums, 1: scan block sums
+} pc;
+
+// 3D cell -> 1D index. The domain is bounded, so a linearised grid is a
+// collision-free ("perfect") spatial hash.
+ivec3 cellCoord(vec3 p) {
+    return clamp(ivec3(floor((p + vec3(pc.halfBox)) / pc.cellSize)),
+                 ivec3(0), ivec3(int(pc.cells) - 1));
+}
+uint cellIndex(ivec3 c) {
+    return uint(c.x) + pc.cells * (uint(c.y) + pc.cells * uint(c.z));
+}
+layout(std430, binding = 0) readonly  buffer InBuf  { Particle pin[];  };   // frame t   (buffer A)
+layout(std430, binding = 1) writeonly buffer OutBuf { Particle pout[]; };   // frame t+1 (buffer B)
+layout(std430, binding = 2) readonly  buffer CellStart { uint cellStart[]; };
+layout(std430, binding = 4) readonly  buffer Sorted    { uint sortedIdx[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+
+    vec3 p = pin[i].pos.xyz;
+    vec3 v = pin[i].vel.xyz;
+    vec3 force = vec3(0.0, 0.0, -pc.gravity);          // unit mass
+    float diam = 2.0 * pc.radius;
+    float diam2 = diam * diam;
+
+    ivec3 c = cellCoord(p);
+    int n = int(pc.cells);
+    // Cell width is at least the particle diameter, so no collision partner
+    // can lie outside this 3x3x3 neighborhood.
+    for (int dz = -1; dz <= 1; ++dz)
+    for (int dy = -1; dy <= 1; ++dy)
+    for (int dx = -1; dx <= 1; ++dx) {                 // 27 neighbouring cells
+        ivec3 q = c + ivec3(dx, dy, dz);
+        if (any(lessThan(q, ivec3(0))) || any(greaterThanEqual(q, ivec3(n)))) continue;
+        uint h = cellIndex(q);
+        uint s = cellStart[h];
+        uint e = (h + 1u < pc.padded) ? cellStart[h + 1u] : pc.count;
+        for (uint k = s; k < e; ++k) {
+            uint j = sortedIdx[k];
+            if (j == i) continue;
+            vec3 d = p - pin[j].pos.xyz;
+            float d2 = dot(d, d);
+            if (d2 < diam2 && d2 > 1e-12) {
+                float dist = sqrt(d2);
+                vec3  nrm  = d / dist;
+                float fn   = pc.stiffness * (diam - dist)
+                           - pc.damping * dot(v - pin[j].vel.xyz, nrm);
+                force += max(fn, 0.0) * nrm;
+            }
+        }
+    }
+
+    // Semi-implicit Euler: update velocity before position and cap extreme
+    // speeds to keep the discrete simulation numerically stable.
+    v += force * pc.dt;
+    float sp = length(v);
+    if (sp > 25.0) v *= 25.0 / sp;                     // safety clamp
+    p += v * pc.dt;
+
+    float lo = -pc.halfBox + pc.radius;                // box walls
+    float hi =  pc.halfBox - pc.radius;
+    for (int a = 0; a < 3; ++a) {
+        if (p[a] < lo) { p[a] = lo; if (v[a] < 0.0) v[a] = -v[a] * pc.restitution; }
+        if (p[a] > hi) { p[a] = hi; if (v[a] > 0.0) v[a] = -v[a] * pc.restitution; }
+    }
+
+    pout[i].pos = vec4(p, 0.0);
+    pout[i].vel = vec4(v, 0.0);
+}

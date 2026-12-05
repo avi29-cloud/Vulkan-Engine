@@ -1,0 +1,53 @@
+Headless validation of the Vulkan compute particle system
+Device: software Vulkan (llvmpipe) with Khronos validation + synchronization validation
+
+=============== N=8000, 400 settle frames ===============
+Device: llvmpipe (LLVM 20.1.2, 256 bits)  (API 1.4)
+N=8000 radius=0.0830566 cells/axis=24 padded=14336 blocks=14
+
+[1] Pipeline + synchronization validation
+  [PASS] particle graphics pipeline created
+  [PASS] no validation / synchronization-validation errors during the run
+
+[2] Correctness vs O(N^2) brute force (one step from a settled state)
+  [PASS] particles actually moved (simulation is running)
+  [PASS] all values finite
+  [PASS] all particles inside the box
+  contacting pairs in this state: 26884 (6.72 per particle)
+  [PASS] state has many contacts (non-trivial comparison)
+  max |dpos| = 1.192e-07   max |dvel| = 3.651e-06   (max |vel| = 1.111)
+  [PASS] grid result matches brute force within float round-off
+  distance tests per particle: grid = 30.7, brute force = 7999
+
+[3] Determinism (two identical runs, bitwise compare)
+  [PASS] bit-identical state after 80 steps
+  [PASS] still no validation errors
+
+validation errors: 0, warnings: 3
+ALL TESTS PASSED
+
+=============== N=30000, 300 settle frames ===============
+Device: llvmpipe (LLVM 20.1.2, 256 bits)  (API 1.4)
+N=30000 radius=0.0534602 cells/axis=37 padded=51200 blocks=50
+
+[1] Pipeline + synchronization validation
+  [PASS] particle graphics pipeline created
+  [PASS] no validation / synchronization-validation errors during the run
+
+[2] Correctness vs O(N^2) brute force (one step from a settled state)
+  [PASS] particles actually moved (simulation is running)
+  [PASS] all values finite
+  [PASS] all particles inside the box
+  contacting pairs in this state: 109506 (7.30 per particle)
+  [PASS] state has many contacts (non-trivial comparison)
+  max |dpos| = 1.192e-07   max |dvel| = 2.146e-06   (max |vel| = 2.505)
+  [PASS] grid result matches brute force within float round-off
+  distance tests per particle: grid = 35.1, brute force = 29999
+
+[3] Determinism (two identical runs, bitwise compare)
+  [PASS] bit-identical state after 80 steps
+  [PASS] still no validation errors
+
+validation errors: 0, warnings: 3
+ALL TESTS PASSED
+

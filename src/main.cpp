@@ -11,6 +11,7 @@
 #include<iostream>
 #include<stdexcept>
 #include<cstdlib>
+#include <cerrno>
 #include<vector>
 #include<cstring>
 #include<map>
@@ -27,6 +28,7 @@
 #define GLM_ENABLE_EXPERIMENTAL
 #include <glm/gtx/hash.hpp>
 #include <cmath>
+#include "particles.hpp"
 
 VkResult CreateDebugUtilsMessengerEXT(VkInstance instance, const VkDebugUtilsMessengerCreateInfoEXT* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkDebugUtilsMessengerEXT* pDebugMessenger){
     auto func = (PFN_vkCreateDebugUtilsMessengerEXT) vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
@@ -89,6 +91,7 @@ class Application {
     public:
     const uint32_t WIDTH =800;
     const uint32_t HEIGHT = 600;
+    uint32_t particleCount = 100000;
     const std::vector<const
     char*> validationLayers ={
         "VK_LAYER_KHRONOS_validation"};
@@ -103,6 +106,8 @@ class Application {
     #endif   
     
     void run(){
+        // Keep initialization, event processing, rendering, and teardown in one
+        // ordered path so every Vulkan resource has a matching lifetime.
         initWindow();
         initVulkan();
         mainloop();
@@ -157,6 +162,8 @@ class Application {
       VkImage colorImage;
       VkDeviceMemory colorImageMemory;
       VkImageView colorImageView;
+      ParticleSystem particles;
+      bool showRoom = false;
 
      struct QueueFamilyIndices{
         std::optional<uint32_t> graphicsFamily;
@@ -208,6 +215,12 @@ class Application {
         auto app = reinterpret_cast<Application*>(glfwGetWindowUserPointer(window));
         app->framebufferResized = true;
      }
+     static void keyCallback(GLFWwindow* window, int key, int, int action, int){
+        if (action != GLFW_PRESS && action != GLFW_REPEAT) return;
+        auto app = reinterpret_cast<Application*>(glfwGetWindowUserPointer(window));
+        if (key == GLFW_KEY_R && action == GLFW_PRESS) app->showRoom = !app->showRoom;
+        else app->particles.onKey(key);
+     }
     void initWindow(){
         if (!glfwInit()) {
             throw std::runtime_error("Failed to initialize GLFW!");}
@@ -221,6 +234,7 @@ class Application {
         }
        glfwSetWindowUserPointer(window, this);
        glfwSetFramebufferSizeCallback(window, framebufferResizeCallback);
+       glfwSetKeyCallback(window, keyCallback);
     }
     VkFormat findSupportedFormat(const std::vector<VkFormat>& candidates, VkImageTiling tiling , VkFormatFeatureFlags features){
         for (VkFormat format : candidates){
@@ -245,7 +259,9 @@ class Application {
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     }
     void initVulkan(){
-        createInstance();
+       // Create the graphics pipeline and particle pipelines only after the
+       // device, swapchain formats, descriptor layouts, and command pool exist.
+       createInstance();
         setupDebugMessenger();
         createSurface();
         pickPhysicalDevice();
@@ -257,6 +273,14 @@ class Application {
         createColorResources();
         createDepthResources();
         createCommandPool();
+        particles.initCompute(physicalDevice, device, graphicsQueue,
+                              findQueueFamilies(physicalDevice).graphicsFamily.value(),
+                              commandPool, VULKAN_ENGINE_SHADER_DIR,
+                              MAX_FRAMES_IN_FLIGHT, particleCount);
+        VkFormat particleDepthFmt = findDepthFormat();
+        particles.initGraphics(descriptorSetLayout, swapChainImageFormat, particleDepthFmt,
+                               hasStencilComponent(particleDepthFmt) ? particleDepthFmt : VK_FORMAT_UNDEFINED,
+                               msaaSamples);
         loadModel();
         createVertexBuffer();
         createIndexBuffer();
@@ -269,60 +293,6 @@ class Application {
         createCommandBuffers();
         createSyncObjects();
     }
-
-   /* void pickPhysicalDevice(){
-        uint32_t deviceCount = 0;
-        std::multimap<int, VkPhysicalDevice> candidates;
-        for(const auto& device : devices){
-            int score = rateDeviceSuitability(device);
-            candidates.insert(std::make_pair(score, device));
-        }
-        if ( candidates.rbegin()->first > 0){
-            physicalDevice = candidates.rbegin()->second;
-        }
-        else{
-            throw std::runtime_error("failed to find a suitable GPU!");
-        }
-       vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
-        if (deviceCount ==0){
-            throw std::runtime_error("failed to find GPUs with Vulkan support");
-        }
-        std::vector<VkPhysicalDevice> devices(deviceCount);
-        vkEnumeratePhysicalDevices(instance, &deviceCount, devices.data());
-          for (const auto& device : devices){
-            if (isDeviceSuitable(device)){
-                physicalDevice = device;
-                break;
-            }
-        }
-        if (physicalDevice == VK_NULL_HANDLE){
-            throw std::runtime_error("failed to find any suitable Gpu!");
-        }
-    }
-   int rateDeviceSuitability(VkPhysicalDevice device){
-         int score = 0;
-          if (deviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU){
-               score+= 1000;//because discrete gpu have performance advantage
-        }
-      score += deviceProperties.limits.maxImageDimensions2D;//maximum possible size of textures affects graphics quality
-       if (!deviceFeatures.geometryShader){
-           return 0;
-       }
-            return score;
-    } */  //This is a robust way to pick a GPU using a scoring system. It checks 
-                            // device properties and favors dedicated graphics cards (Discrete GPUs) 
-                            // over integrated graphics, while also checking maximum texture sizes.
-    
-    /*bool isDeviceSuitable(VkPhysicalDevice device){
-        VkPhysicalDeviceProperties deviceProperties;
-        vkGetPhysicalDeviceProperties(device, &deviceProperties);
-        VkPhysicalDeviceFeatures deviceFeatures;
-        vkGetPhysicalDeviceFeatures(device, &deviceFeatures);
-      
-        return deviceProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
-               deviceFeatures.geometryShader;
-
-    }*/
 
     void createSurface(){
         if (glfwCreateWindowSurface(instance, window, nullptr,&surface)!= VK_SUCCESS){
@@ -479,6 +449,8 @@ class Application {
     VkPhysicalDeviceFeatures supportedFeatures;
     vkGetPhysicalDeviceFeatures(device, &supportedFeatures);
 
+    // The renderer uses dynamic rendering and synchronization2; particle
+    // fragment shading also relies on the Vulkan 1.3 demote instruction.
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     VkPhysicalDeviceFeatures2 f2{};
@@ -487,10 +459,20 @@ class Application {
     vkGetPhysicalDeviceFeatures2(device, &f2);
 
     bool has13 = props.apiVersion >= VK_API_VERSION_1_3 &&
-                 f13.dynamicRendering && f13.synchronization2;
+                 f13.dynamicRendering && f13.synchronization2 &&
+                 f13.shaderDemoteToHelperInvocation;
+
+    // Compute dispatches share the graphics queue so simulation writes are
+    // ordered with particle rendering without cross-queue ownership transfers.
+    uint32_t qfCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &qfCount, nullptr);
+    std::vector<VkQueueFamilyProperties> qfProps(qfCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &qfCount, qfProps.data());
+    bool hasCompute = indices.isComplete() &&
+        (qfProps[indices.graphicsFamily.value()].queueFlags & VK_QUEUE_COMPUTE_BIT);
 
     return indices.isComplete() && extensionsSupported && swapChainAdequate &&
-           has13 && supportedFeatures.samplerAnisotropy;
+           has13 && supportedFeatures.samplerAnisotropy && hasCompute;
  }
 
  void createLogicalDevice(){
@@ -506,10 +488,12 @@ class Application {
             .pQueuePriorities = &queuePriority
         });
     }
+   // Enable only the Vulkan 1.3 features checked during device selection.
    VkPhysicalDeviceVulkan13Features features13{};
    features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
    features13.dynamicRendering = VK_TRUE;
    features13.synchronization2 = VK_TRUE;
+   features13.shaderDemoteToHelperInvocation = VK_TRUE;
 
    VkPhysicalDeviceFeatures deviceFeatures{};
    deviceFeatures.samplerAnisotropy = VK_TRUE;
@@ -598,29 +582,6 @@ void createImageViews(){
     swapChainImageViews.resize(swapChainImages.size());
 
     for (size_t i =0; i<swapChainImages.size();i++){
-        /*VkImageViewCreateInfo createInfo{};
-        createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        createInfo.image = swapChainImages[i];
-
-        createInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;//tell Vulkan its a standard 2Dtexture and use our chosen color format
-        createInfo.format = swapChainImageFormat;
-
-        createInfo.components.r =VK_COMPONENT_SWIZZLE_IDENTITY;//Dont mix up the colors
-        createInfo.components.g =VK_COMPONENT_SWIZZLE_IDENTITY;
-        createInfo.components.b =VK_COMPONENT_SWIZZLE_IDENTITY;
-        createInfo.components.a =VK_COMPONENT_SWIZZLE_IDENTITY;
-
-        createInfo.subresourceRange.aspectMask= VK_IMAGE_ASPECT_COLOR_BIT;
-        createInfo.subresourceRange.baseMipLevel=0;
-        createInfo.subresourceRange.levelCount=1;
-        createInfo.subresourceRange.baseArrayLayer=0;
-        createInfo.subresourceRange.layerCount =1;
-
-
-        if (vkCreateImageView(device, &createInfo ,nullptr, &swapChainImageViews[i]) != VK_SUCCESS){
-            std::runtime_error("failed to create image views");
-        }*/  // old loop 
-
         swapChainImageViews[i] = createImageView(swapChainImages[i], swapChainImageFormat, VK_IMAGE_ASPECT_COLOR_BIT,1);
     }
 }
@@ -1046,84 +1007,36 @@ uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties){
     }
 
  }
+void createDeviceLocalBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage,
+                             VkBuffer& buffer, VkDeviceMemory& memory){
+    // Upload through host-visible staging memory, then keep frequently used
+    // geometry in device-local memory for GPU access.
+    VkBuffer staging;
+    VkDeviceMemory stagingMemory;
+    createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                 staging, stagingMemory);
+
+    void* mapped;
+    vkMapMemory(device, stagingMemory, 0, size, 0, &mapped);
+    memcpy(mapped, data, static_cast<size_t>(size));
+    vkUnmapMemory(device, stagingMemory);
+
+    createBuffer(size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, buffer, memory);
+    copyBuffer(staging, buffer, size);
+    vkDestroyBuffer(device, staging, nullptr);
+    vkFreeMemory(device, stagingMemory, nullptr);
+}
+
 void createVertexBuffer(){
- 
-    VkDeviceSize bufferSize = sizeof(vertices[0])* vertices.size();
-    /*VkBufferCreateInfo bufferInfo{};
-    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bufferInfo.size = bufferSize;
-    bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    if (vkCreateBuffer(device, &bufferInfo ,nullptr ,&vertexBuffer )!= VK_SUCCESS){
-        throw std::runtime_error("failed to create vertex buffer");
-
-    }
-    VkMemoryRequirements memRequirements;
-    vkGetBufferMemoryRequirements(device , vertexBuffer , &memRequirements);
-
-    VkMemoryAllocateInfo allocInfo{};
-    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocInfo.allocationSize = memRequirements.size;
-    allocInfo.memoryTypeIndex = findMemoryType(memRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-    if(vkAllocateMemory(device, &allocInfo, nullptr , &vertexBufferMemory)!= VK_SUCCESS){
-        throw std::runtime_error("failed to allocate vertex buffer memory");
-
-    }
-
-    vkBindBufferMemory (device, vertexBuffer, vertexBufferMemory, 0);
-
-    void* data;
-    vkMapMemory(device , vertexBufferMemory , 0, bufferSize , 0,&data);
-      memcpy(data, vertices.data(),(size_t)bufferSize);
-    vkUnmapMemory(device,vertexBufferMemory);  */
-
-// now we have other tools so we dont need this
-
-VkBuffer stagingBuffer;
-VkDeviceMemory stagingBufferMemory;
-
-//slow staging buffer that cpu can write to
-createBuffer(bufferSize , VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, stagingBuffer, stagingBufferMemory);
-
-// map and copy our array into staging buffer
-void* data;
-vkMapMemory(device , stagingBufferMemory , 0 , bufferSize , 0 , &data);
- memcpy(data, vertices.data(), (size_t)bufferSize);
-vkUnmapMemory(device , stagingBufferMemory);
-
-//gpu only memory buffer
-createBuffer(bufferSize , VK_BUFFER_USAGE_TRANSFER_DST_BIT |VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, vertexBuffer , vertexBufferMemory);
-
-//  command gpu to copy from staging to fast memory
-
-copyBuffer(stagingBuffer , vertexBuffer , bufferSize);
-
-// Destroy the temporary staging buffer
-
-vkDestroyBuffer(device , stagingBuffer , nullptr);
-vkFreeMemory(device , stagingBufferMemory , nullptr);
+    createDeviceLocalBuffer(vertices.data(), sizeof(vertices[0]) * vertices.size(),
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertexBuffer, vertexBufferMemory);
 }
 
 void createIndexBuffer(){
-    VkDeviceSize bufferSize = sizeof(indices[0] )* indices.size();
-
-    VkBuffer stagingBuffer;
-    VkDeviceMemory stagingBufferMemory;
-    createBuffer(bufferSize , VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |VK_MEMORY_PROPERTY_HOST_COHERENT_BIT , stagingBuffer, stagingBufferMemory);
-
-    void* data;
-    vkMapMemory(device , stagingBufferMemory , 0 , bufferSize , 0 , &data);
-      memcpy(data , indices.data(), (size_t)bufferSize);
-    vkUnmapMemory(device , stagingBufferMemory);
-    
-    createBuffer(bufferSize , VK_BUFFER_USAGE_TRANSFER_DST_BIT |VK_BUFFER_USAGE_INDEX_BUFFER_BIT , VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT , indexBuffer, indexBufferMemory);
-
-    copyBuffer(stagingBuffer , indexBuffer , bufferSize);
-
-    vkDestroyBuffer(device , stagingBuffer , nullptr);
-    vkFreeMemory(device , stagingBufferMemory , nullptr);
+    createDeviceLocalBuffer(indices.data(), sizeof(indices[0]) * indices.size(),
+                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indexBuffer, indexBufferMemory);
 }
 
 void createUniformBuffers(){
@@ -1171,10 +1084,6 @@ void createTextureImage(){
     //execute copy from the staging buffer
     copyBufferToImage(stagingBuffer,textureImage,static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight));
 
-    /*transition layout to prepare for shader reading 
-
-    transitionImageLayout(textureImage,VK_FORMAT_R8G8B8A8_SRGB,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);*/
-
     // Generate Mipmaps
     generateMipmaps(textureImage, VK_FORMAT_R8G8B8A8_SRGB, texWidth, texHeight, mipLevels);
     //cleanup the staging buffer
@@ -1188,10 +1097,11 @@ void createTextureImageView(){
 }
 void createDepthResources(){
     VkFormat depthFormat = findDepthFormat();
-    //VkExtent2D swapChainExtent = swapChainExtent(querySwapChainSupport(physicalDevice));
     createImage(swapChainExtent.width, swapChainExtent.height , 1,msaaSamples, depthFormat , VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,depthImage,depthImageMemory);//msaa samples
 
-    depthImageView = createImageView(depthImage , depthFormat , VK_IMAGE_ASPECT_DEPTH_BIT,1);
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (hasStencilComponent(depthFormat)) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    depthImageView = createImageView(depthImage, depthFormat, aspect, 1);
 }
 void createColorResources(){
     VkFormat colorFormat = swapChainImageFormat;
@@ -1264,15 +1174,6 @@ void createDescriptorSets(){
         bufferInfo.offset = 0;
         bufferInfo.range = sizeof(UniformBufferObject);
 
-        /*VkWriteDescriptorSet descriptorWrite{};
-        descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        descriptorWrite.dstSet = descriptorSets[i];
-        descriptorWrite.dstBinding = 0;
-        descriptorWrite.dstArrayElement = 0;
-        descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        descriptorWrite.descriptorCount = 1;
-        descriptorWrite.pBufferInfo = &bufferInfo;*/
-        
         //connection 2 : The texture Image and sampler 
         VkDescriptorImageInfo imageInfo{};
         imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1299,7 +1200,7 @@ void createDescriptorSets(){
       descriptorWrites[1].descriptorCount = 1;
       descriptorWrites[1].pImageInfo = &imageInfo;
 
-       // vkUpdateDescriptorSets(device , 1 , &descriptorWrite , 0 , nullptr); old
+
 
        //send both connections to gpu at once
        vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()),descriptorWrites.data(), 0, nullptr);
@@ -1315,11 +1216,7 @@ void updateUniformBuffer(uint32_t frameIndex){
     //model : spin it around Z axis
     ubo.model = glm::rotate(glm::mat4(1.0f), time * glm::radians(90.0f),glm::vec3(0.0f,0.0f,1.0f));
 
-  /* //view :camera looking from x:2 , y:2, z:2 down towards the center(0,0,0)
-
-   ubo.view = glm::lookAt(glm::vec3(1.0f, 2.0f, 1.0f), glm::vec3(0.0f,0.0f,0.f) , glm::vec3(0.0f,0.0f,1.0f));*/
-
-   //camera distance smoothly ping pong 1 to 8 units away to check the mipmapping
+   // Camera distance smoothly varies to show the model's mipmapping.
    float camDist = 4.5f +3.5f *std::sin(time * 2.0f);
    ubo.view =glm ::lookAt(glm::vec3(camDist , camDist, camDist*0.5f),glm::vec3(0.0f, 0.0f,0.0f),glm::vec3(0.0f,0.0f,1.0f));
 
@@ -1330,6 +1227,15 @@ void updateUniformBuffer(uint32_t frameIndex){
    //vulkan quirk: flip the y axis
 
    ubo.proj[1][1] *= -1;
+
+   // The particle box is centered at the origin; orbiting gives it depth
+   // cues, while the room toggle restores the model's original camera path.
+   if (!showRoom) {
+       float a = time * 0.25f;
+       ubo.model = glm::mat4(1.0f);
+       ubo.view = glm::lookAt(glm::vec3(8.0f * std::cos(a), 8.0f * std::sin(a), 4.0f),
+                              glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+   }
 
 //copying the math into gpu memory
    memcpy(uniformBuffersMapped[frameIndex] , &ubo , sizeof(ubo));
@@ -1394,6 +1300,11 @@ void updateUniformBuffer(uint32_t frameIndex){
     if (vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS){
         throw std::runtime_error("failed to begin recording command buffer");
     }
+    // Compute must be recorded before rendering so its final SSBO state is
+    // available to the particle vertex shader in this same submission.
+    particles.recordCompute(cmd, currentFrame);
+    // Prepare multisampled color, swapchain, and depth images for dynamic
+    // rendering; the swapchain image is resolved from the multisample target.
     transitionImageLayoutCmd(cmd, colorImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1449,7 +1360,8 @@ void updateUniformBuffer(uint32_t frameIndex){
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     VkRect2D scissor{ {0, 0}, swapChainExtent };
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
+    if (showRoom) vkCmdDrawIndexed(cmd, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
+    particles.recordDraw(cmd, descriptorSets[currentFrame]);
     vkCmdEndRendering(cmd);
     transitionImageLayoutCmd(cmd, swapChainImages[imageIndex],
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1484,7 +1396,12 @@ void updateUniformBuffer(uint32_t frameIndex){
  }
 
  void drawFrame(){
+    // The frame fence protects its command buffer, uniform buffer, and timing
+    // queries from reuse until the previous GPU submission has completed.
     vkWaitForFences(device, 1, &inFlightFences[currentFrame], VK_TRUE, UINT64_MAX);
+    particles.collectTimings(currentFrame);
+    static uint32_t titleTick = 0;
+    if (++titleTick % 30 == 0) glfwSetWindowTitle(window, particles.status().c_str());
     uint32_t imageIndex;
     VkResult result = vkAcquireNextImageKHR(device, swapChain, UINT64_MAX,
                                             imageAvailableSemaphores[currentFrame],
@@ -1496,10 +1413,14 @@ void updateUniformBuffer(uint32_t frameIndex){
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR){
         throw std::runtime_error("failed to acquire swap chain image");
     }
+    // Reset only after acquisition succeeds: an early return must not leave
+    // an unsignaled fence that would stall this frame slot forever.
     vkResetFences(device, 1, &inFlightFences[currentFrame]);
     updateUniformBuffer(currentFrame);
     vkResetCommandBuffer(commandBuffers[currentFrame], 0);
     recordCommandBuffer(commandBuffers[currentFrame], imageIndex);
+    // Wait for image acquisition before color writes and signal the semaphore
+    // associated with this swapchain image for presentation.
     VkSemaphoreSubmitInfo waitInfo{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
         .semaphore = imageAvailableSemaphores[currentFrame],
@@ -1614,11 +1535,6 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     createInfo.pUserData = nullptr;                                                        
  }
     
- /*uint32_t findQueueFamilies(VkPhysicialDevice device){
- //Logic to find graphics queue family
- }*/ //was just a placeholder
-
-
 void createInstance(){
         if (enableValidationLayers && !checkValidationLayerSupport()){
             throw std::runtime_error("validation layers requested, but not availablr");
@@ -1701,7 +1617,9 @@ void createInstance(){
     }
 
     void cleanup(){
+        // Wait for outstanding work before destroying any GPU-owned objects.
         vkDeviceWaitIdle(device);
+        particles.destroy();
         cleanSwapChain();
 
         for (auto semaphore : renderFinishedSemaphores){
@@ -1741,9 +1659,19 @@ void createInstance(){
 };
 
 
-int main(){
+int main(int argc, char** argv){
     Application app;
  try {
+    if (argc > 2) throw std::invalid_argument("usage: VulkanEngine [particle-count]");
+    if (argc == 2) {
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long parsed = std::strtoul(argv[1], &end, 10);
+        if (errno != 0 || end == argv[1] || *end != '\0' || parsed < 1000 || parsed > 1000000) {
+            throw std::invalid_argument("particle-count must be an integer from 1000 to 1000000");
+        }
+        app.particleCount = static_cast<uint32_t>(parsed);
+    }
     app.run();
 
  }catch (const std::exception& e){

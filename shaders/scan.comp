@@ -1,0 +1,79 @@
+#version 450
+
+// Convert cell counts into exclusive cell offsets using a two-level scan:
+// each workgroup scans 1024 values and emits one partial sum.
+layout(local_size_x = 512) in;
+// ---- shared by all particle compute kernels (inlined via #include-free copy) ----
+struct Particle { vec4 pos; vec4 vel; };          // 32 bytes, std430
+
+layout(push_constant) uniform Params {
+    float dt;          // time step (s)
+    uint  count;       // number of particles N
+    uint  cells;       // grid cells per axis
+    uint  padded;      // cells^3 rounded up to a multiple of 1024
+    float radius;      // particle radius r
+    float cellSize;    // grid cell edge (>= 2r)
+    float halfBox;     // half edge of the cubic domain
+    float stiffness;   // contact spring k
+    float damping;     // contact damper c
+    float gravity;     // g (acts along -z)
+    float restitution; // wall bounce factor
+    uint  scanMode;    // 0: scan cellStart + write block sums, 1: scan block sums
+} pc;
+
+// 3D cell -> 1D index. The domain is bounded, so a linearised grid is a
+// collision-free ("perfect") spatial hash.
+ivec3 cellCoord(vec3 p) {
+    return clamp(ivec3(floor((p + vec3(pc.halfBox)) / pc.cellSize)),
+                 ivec3(0), ivec3(int(pc.cells) - 1));
+}
+uint cellIndex(ivec3 c) {
+    return uint(c.x) + pc.cells * (uint(c.y) + pc.cells * uint(c.z));
+}
+// Work-efficient (Blelloch) exclusive scan of 1024 elements per work group.
+layout(std430, binding = 2) buffer CellStart { uint cellStart[]; };
+layout(std430, binding = 5) buffer BlockSums { uint blockSums[]; };
+shared uint temp[1024];
+
+uint ld(uint i)          { return pc.scanMode == 0u ? cellStart[i] : blockSums[i]; }
+void st(uint i, uint v)  { if (pc.scanMode == 0u) cellStart[i] = v; else blockSums[i] = v; }
+
+void main() {
+    uint t    = gl_LocalInvocationID.x;
+    uint blk  = gl_WorkGroupID.x;
+    uint base = blk * 1024u;
+    temp[2u*t]      = ld(base + 2u*t);
+    temp[2u*t + 1u] = ld(base + 2u*t + 1u);
+
+    uint offset = 1u;
+    // Blelloch up-sweep builds partial sums in shared memory.
+    for (uint d = 512u; d > 0u; d >>= 1) {
+        barrier();
+        if (t < d) {
+            uint ai = offset * (2u*t + 1u) - 1u;
+            uint bi = offset * (2u*t + 2u) - 1u;
+            temp[bi] += temp[ai];
+        }
+        offset <<= 1;
+    }
+    barrier();
+    if (t == 0u) {
+        if (pc.scanMode == 0u) blockSums[blk] = temp[1023];
+        temp[1023] = 0u;
+    }
+    // Down-sweep turns the reduction tree into exclusive prefix offsets.
+    for (uint d = 1u; d < 1024u; d <<= 1) {
+        offset >>= 1;
+        barrier();
+        if (t < d) {
+            uint ai = offset * (2u*t + 1u) - 1u;
+            uint bi = offset * (2u*t + 2u) - 1u;
+            uint tmp = temp[ai];
+            temp[ai] = temp[bi];
+            temp[bi] += tmp;
+        }
+    }
+    barrier();
+    st(base + 2u*t,      temp[2u*t]);
+    st(base + 2u*t + 1u, temp[2u*t + 1u]);
+}

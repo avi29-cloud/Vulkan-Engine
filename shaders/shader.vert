@@ -12,6 +12,9 @@ void main(){
 
 
 #version 450
+
+// Camera matrices are uploaded once per frame through descriptor set 0,
+// binding 0; they transform model-space vertices into clip space.
 layout(binding = 0 )uniform UniformBufferObject{
    mat4 model;
    mat4 view;
@@ -25,9 +28,8 @@ layout (location = 2) in vec2 inTexCoord; // The new UV data
 layout(location = 0) out vec3 fragColor;
 layout(location =1) out vec2 fragTexCoord; //Passing it to fragment shader
 void main(){
-   //vertex * Model * View * Projection (read from right to left)
-
- //gl_Position = ubo.proj * ubo.view * ubo.model * vec4(inPosition, 0.0,1.0);
+   // Apply model, view, then projection transforms (matrix multiplication is
+   // evaluated right-to-left) and forward per-vertex material attributes.
    gl_Position = ubo.proj * ubo.view * ubo.model * vec4(inPosition,1.0);
    fragColor = inColor;
 

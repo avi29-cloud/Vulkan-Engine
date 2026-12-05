@@ -1,0 +1,40 @@
+#version 450
+
+// Each invocation bins one particle into its linearized 3D grid cell.
+layout(local_size_x = 128) in;
+// ---- shared by all particle compute kernels (inlined via #include-free copy) ----
+struct Particle { vec4 pos; vec4 vel; };          // 32 bytes, std430
+
+layout(push_constant) uniform Params {
+    float dt;          // time step (s)
+    uint  count;       // number of particles N
+    uint  cells;       // grid cells per axis
+    uint  padded;      // cells^3 rounded up to a multiple of 1024
+    float radius;      // particle radius r
+    float cellSize;    // grid cell edge (>= 2r)
+    float halfBox;     // half edge of the cubic domain
+    float stiffness;   // contact spring k
+    float damping;     // contact damper c
+    float gravity;     // g (acts along -z)
+    float restitution; // wall bounce factor
+    uint  scanMode;    // 0: scan cellStart + write block sums, 1: scan block sums
+} pc;
+
+// 3D cell -> 1D index. The domain is bounded, so a linearised grid is a
+// collision-free ("perfect") spatial hash.
+ivec3 cellCoord(vec3 p) {
+    return clamp(ivec3(floor((p + vec3(pc.halfBox)) / pc.cellSize)),
+                 ivec3(0), ivec3(int(pc.cells) - 1));
+}
+uint cellIndex(ivec3 c) {
+    return uint(c.x) + pc.cells * (uint(c.y) + pc.cells * uint(c.z));
+}
+layout(std430, binding = 0) readonly buffer InBuf     { Particle pin[]; };
+layout(std430, binding = 2) buffer CellStart          { uint cellStart[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    uint h = cellIndex(cellCoord(pin[i].pos.xyz));
+    // Multiple particles may occupy one cell, so increment its count atomically.
+    atomicAdd(cellStart[h], 1u);
+}

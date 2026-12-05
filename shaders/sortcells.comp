@@ -1,0 +1,48 @@
+#version 450
+
+// Restore deterministic particle ordering inside each cell after parallel
+// scattering; physics then accumulates neighbor forces in a fixed order.
+layout(local_size_x = 128) in;
+// ---- shared by all particle compute kernels (inlined via #include-free copy) ----
+struct Particle { vec4 pos; vec4 vel; };          // 32 bytes, std430
+
+layout(push_constant) uniform Params {
+    float dt;          // time step (s)
+    uint  count;       // number of particles N
+    uint  cells;       // grid cells per axis
+    uint  padded;      // cells^3 rounded up to a multiple of 1024
+    float radius;      // particle radius r
+    float cellSize;    // grid cell edge (>= 2r)
+    float halfBox;     // half edge of the cubic domain
+    float stiffness;   // contact spring k
+    float damping;     // contact damper c
+    float gravity;     // g (acts along -z)
+    float restitution; // wall bounce factor
+    uint  scanMode;    // 0: scan cellStart + write block sums, 1: scan block sums
+} pc;
+
+// 3D cell -> 1D index. The domain is bounded, so a linearised grid is a
+// collision-free ("perfect") spatial hash.
+ivec3 cellCoord(vec3 p) {
+    return clamp(ivec3(floor((p + vec3(pc.halfBox)) / pc.cellSize)),
+                 ivec3(0), ivec3(int(pc.cells) - 1));
+}
+uint cellIndex(ivec3 c) {
+    return uint(c.x) + pc.cells * (uint(c.y) + pc.cells * uint(c.z));
+}
+// Atomics make the order inside a cell arbitrary. Sorting each (small) cell by
+// particle index restores a fixed summation order, which makes results repeatable.
+layout(std430, binding = 2) buffer CellStart { uint cellStart[]; };
+layout(std430, binding = 4) buffer Sorted    { uint sortedIdx[]; };
+void main() {
+    uint h = gl_GlobalInvocationID.x;
+    if (h >= pc.padded) return;
+    uint s = cellStart[h];
+    uint e = (h + 1u < pc.padded) ? cellStart[h + 1u] : pc.count;
+    for (uint a = s + 1u; a < e; ++a) {
+        uint v = sortedIdx[a];
+        uint b = a;
+        while (b > s && sortedIdx[b - 1u] > v) { sortedIdx[b] = sortedIdx[b - 1u]; --b; }
+        sortedIdx[b] = v;
+    }
+}
