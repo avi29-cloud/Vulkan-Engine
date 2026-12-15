@@ -204,6 +204,23 @@ private:
     VkDeviceMemory colorImageMemory; // GPU memory backing colorImage
     VkImageView colorImageView; // view into colorImage
     fastgltf::Asset gltfAsset; // holds the parsed glTF/glb scene, meshes, materials, and image data
+    // Camera state (Y-up to match glTF)
+glm::vec3 cameraPos   = glm::vec3(0.0f, 0.0f, 4.0f);  // starting camera position in world space
+glm::vec3 cameraFront = glm::vec3(0.0f, 0.0f, -1.0f); // direction the camera is currently looking
+glm::vec3 cameraUp    = glm::vec3(0.0f, 1.0f, 0.0f);  // world up vector (Y-up)
+
+float yaw   = -90.0f; // horizontal angle in degrees (-90 points straight down -Z)
+float pitch = 0.0f;   // vertical angle in degrees (0 = level horizon)
+
+// Mouse tracking state
+float lastX = WIDTH / 2.0f;  // previous mouse X position
+float lastY = HEIGHT / 2.0f; // previous mouse Y position
+bool firstMouse = true;      // prevents a sudden camera snap on the very first mouse movement
+
+// Frame timing (keeps movement speed consistent regardless of FPS)
+float deltaTime = 0.0f;     // seconds elapsed between the previous frame and current frame
+float lastFrameTime = 0.0f; // timestamp of the previous frame
+
 
     // Holds indices of GPU queue families we need
     struct QueueFamilyIndices{
@@ -256,9 +273,46 @@ private:
     // Called automatically by GLFW whenever the window is resized
     static void framebufferResizeCallback(GLFWwindow* window, int width, int height){
         auto app = reinterpret_cast<Application*>(glfwGetWindowUserPointer(window)); // retrieve 'this' Application pointer
-        app->framebufferResized = true; // mark swapchain as needing recreation
+        // Called automatically by GLFW whenever the mouse moves
+             app->framebufferResized = true; // mark swapchain as needing recreation
     }
 
+    static void mouseCallback(GLFWwindow* window, double xposIn, double yposIn) {
+    auto app = reinterpret_cast<Application*>(glfwGetWindowUserPointer(window)); // get 'this' Application pointer
+
+    float xpos = static_cast<float>(xposIn);
+    float ypos = static_cast<float>(yposIn);
+
+    // On the first mouse event, sync lastX/lastY so the camera doesn't violently jump
+    if (app->firstMouse) {
+        app->lastX = xpos;
+        app->lastY = ypos;
+        app->firstMouse = false;
+    }
+
+    float xoffset = xpos - app->lastX; // positive when moving mouse right
+    float yoffset = app->lastY - ypos; // reversed because screen Y coordinates go from top to bottom
+    app->lastX = xpos;
+    app->lastY = ypos;
+
+    const float sensitivity = 0.1f; // mouse look speed (lower = slower)
+    xoffset *= sensitivity;
+    yoffset *= sensitivity;
+
+    app->yaw   += xoffset; // turn left/right
+    app->pitch += yoffset; // look up/down
+
+    // Clamp pitch so looking straight up/down doesn't flip the camera upside down
+    app->pitch = std::clamp(app->pitch, -89.0f, 89.0f);
+
+    // Convert spherical angles (yaw, pitch) into a 3D unit direction vector
+    glm::vec3 direction;
+    direction.x = std::cos(glm::radians(app->yaw)) * std::cos(glm::radians(app->pitch));
+    direction.y = std::sin(glm::radians(app->pitch));
+    direction.z = std::sin(glm::radians(app->yaw)) * std::cos(glm::radians(app->pitch));
+    app->cameraFront = glm::normalize(direction);
+}
+   
     void initWindow(){
         if (!glfwInit()) { // start up GLFW
             throw std::runtime_error("Failed to initialize GLFW!");
@@ -273,6 +327,8 @@ private:
         }
         glfwSetWindowUserPointer(window, this); // attach this Application instance to the window
         glfwSetFramebufferSizeCallback(window, framebufferResizeCallback); // register resize callback
+        glfwSetCursorPosCallback(window, mouseCallback); // trigger mouseCallback whenever the cursor moves
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED); // hide and lock cursor to the window for FPS look 
     }
 
     // Searches candidate image formats and returns the first one supported by our GPU with the required features
@@ -1291,7 +1347,7 @@ private:
     void loadModel() {
         // Build the full path to the model using our CMake resource directory macro
         std::filesystem::path path =
-            std::filesystem::path(VULKAN_ENGINE_RESOURCE_DIR) / "objects" / "axe.glb";
+            std::filesystem::path(VULKAN_ENGINE_RESOURCE_DIR) / "objects" / "grim reaper.glb";
 
         // Read the file bytes from disk into fastgltf's buffer
         auto data = fastgltf::GltfDataBuffer::FromPath(path);
@@ -1775,35 +1831,33 @@ private:
         }
     }
 
-    void updateUniformBuffer(uint32_t currentImage){
-        static auto startTime = std::chrono::high_resolution_clock::now(); // recorded once on first frame
-        auto currentTime = std::chrono::high_resolution_clock::now(); // current timestamp
-        float time = std::chrono::duration<float, std::chrono::seconds::period>(currentTime - startTime).count(); // elapsed seconds
+    void updateUniformBuffer(uint32_t currentImage) {
+    UniformBufferObject ubo{};
 
-        UniformBufferObject ubo{};
-        // model : spin around glTF's Y-up axis at 45 degrees/sec
-        ubo.model = glm::rotate(glm::mat4(1.0f), time * glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+    // Keep the model stationary at the origin (remove the spin animation)
+    ubo.model = glm::mat4(1.0f);
 
-        /* // old Z-up view for viking_room.obj:
-        ubo.view = glm::lookAt(glm::vec3(1.0f, 2.0f, 1.0f), glm::vec3(0.0f,0.0f,0.f) , glm::vec3(0.0f,0.0f,1.0f));*/
+    // View matrix: sit at cameraPos and look straight ahead along cameraFront
+    ubo.view = glm::lookAt(
+        cameraPos,               // camera eye position
+        cameraPos + cameraFront, // target point directly in front of the camera
+        cameraUp                 // Y-up vector
+    );
 
-        // camera distance smoothly ping-pongs between 1 and 8 units away to check mipmapping (using glTF Y-up)
-        float camDist = 4.5f + 3.5f * std::sin(time * 2.0f);
-        ubo.view = glm::lookAt(
-            glm::vec3(camDist, camDist * 0.5f, camDist), // camera eye position
-            glm::vec3(0.0f, 0.0f, 0.0f), // looking at origin
-            glm::vec3(0.0f, 1.0f, 0.0f) // Y is up in glTF
-        );
+    // Perspective projection: 45 deg FOV, current aspect ratio, near 0.1, far 100.0
+    ubo.proj = glm::perspective(
+        glm::radians(45.0f),
+        swapChainExtent.width / static_cast<float>(swapChainExtent.height),
+        0.1f,
+        100.0f
+    );
 
-        // projection : 45 degree FOV, aspect ratio, near plane 0.1, far plane 100.0
-        ubo.proj = glm::perspective(glm::radians(45.0f), swapChainExtent.width / (float)swapChainExtent.height, 0.1f, 100.0f);
+    // Vulkan quirk: flip Y axis once so top of screen is -1 and bottom is +1
+    ubo.proj[1][1] *= -1;
 
-        // vulkan quirk: flip the y axis ONCE (previously this line was duplicated and canceled itself out!)
-        ubo.proj[1][1] *= -1;
-
-        //copying the math into gpu memory
-        memcpy(uniformBuffersMapped[currentImage], &ubo, sizeof(ubo));
-    }
+    // Copy matrices into persistently mapped GPU memory
+    memcpy(uniformBuffersMapped[currentImage], &ubo, sizeof(ubo));
+    }   
 
     void createCommandPool(){
         QueueFamilyIndices queueFamilyIndices = findQueueFamilies(physicalDevice);
@@ -1990,6 +2044,36 @@ private:
         }
     }
 
+    // Polls keyboard state every frame and moves the camera smoothly using deltaTime
+void processInput() {
+    // Press ESC to close the window (essential when the cursor is locked!)
+    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+        glfwSetWindowShouldClose(window, true);
+    }
+
+    float speed = 3.0f * deltaTime; // 3 world units per second
+    glm::vec3 cameraRight = glm::normalize(glm::cross(cameraFront, cameraUp)); // vector pointing to camera's right
+
+    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
+        cameraPos += cameraFront * speed; // move forward
+    }
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) {
+        cameraPos -= cameraFront * speed; // move backward
+    }
+    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) {
+        cameraPos -= cameraRight * speed; // strafe left
+    }
+    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) {
+        cameraPos += cameraRight * speed; // strafe right
+    }
+    if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) {
+        cameraPos += cameraUp * speed; // fly straight up
+    }
+    if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) {
+        cameraPos -= cameraUp * speed; // fly straight down
+    }
+}
+
     void setupDebugMessenger(){
         if(!enableValidationLayers) return; // skip in Release mode
         VkDebugUtilsMessengerCreateInfoEXT createInfo;
@@ -2000,13 +2084,18 @@ private:
         }
     }
 
-    void mainloop(){
-        while (!glfwWindowShouldClose(window)){ // keep running until user clicks X
-            glfwPollEvents(); // handle OS window events (resize, keyboard, close)
-            drawFrame(); // render one frame
-        }
-        vkDeviceWaitIdle(device); // wait for GPU to finish the last frame before cleanup() destroys everything
+   void mainloop() {
+    while (!glfwWindowShouldClose(window)) {
+        float currentFrameTime = static_cast<float>(glfwGetTime()); // total seconds since GLFW initialized
+        deltaTime = currentFrameTime - lastFrameTime;               // time elapsed since last frame
+        lastFrameTime = currentFrameTime;
+
+        glfwPollEvents(); // process mouse movement and window events
+        processInput();   // apply WASD / Space / Shift / ESC input
+        drawFrame();      // render frame with updated camera
     }
+    vkDeviceWaitIdle(device); // wait for GPU to finish before cleanup()
+}
 
     bool checkValidationLayerSupport(){ //Validation layer
         uint32_t layerCount;
