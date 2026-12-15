@@ -13,3 +13,5 @@ VulkanEngine
 # Platform files
 .DS_Store
 Thumbs.db
+
+*.glb
