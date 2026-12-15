@@ -1,10 +1,21 @@
 cmake_minimum_required(VERSION 3.16)
-
 project(VulkanEngine LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(FetchContent)
+
+FetchContent_Declare(
+    fastgltf
+    GIT_REPOSITORY https://github.com/spnda/fastgltf.git
+    GIT_TAG v1.0.1
+)
+FetchContent_MakeAvailable(fastgltf)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(fastgltf PRIVATE -Wno-undef)
+endif()
 
 find_package(Vulkan REQUIRED)
 find_package(glfw3 CONFIG REQUIRED)
@@ -45,4 +56,9 @@ target_compile_definitions(VulkanEngine PRIVATE
     VULKAN_ENGINE_SHADER_DIR="${SHADER_OUTPUT_DIR}"
     VULKAN_ENGINE_RESOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resource files"
 )
-target_link_libraries(VulkanEngine PRIVATE Vulkan::Vulkan glfw glm::glm)
+target_link_libraries(VulkanEngine PRIVATE
+    Vulkan::Vulkan
+    glfw
+    glm::glm
+    fastgltf::fastgltf
+)
