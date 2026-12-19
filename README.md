@@ -104,4 +104,4 @@ ENABLE_VULKAN_RENDERDOC_CAPTURE=1 qrenderdoc
 ## Credits
 
 - [Vulkan Tutorial](https://vulkan-tutorial.com) by Alexander Overvoorde
-- Model: add the artist's name, source link, and license here
+- Model: -[Pixellabs](https://pixabay.com/3d-models/undead-grim-reaper-dark-fantasy-glb-3417/)
