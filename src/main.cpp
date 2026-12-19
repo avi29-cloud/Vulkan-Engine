@@ -314,7 +314,19 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
 }
    
     void initWindow(){
-        if (!glfwInit()) { // start up GLFW
+
+    // Print exact GLFW error messages instead of silently returning false
+    glfwSetErrorCallback([](int code, const char* desc) {
+        std::cerr << "GLFW error (" << code << "): " << desc << std::endl;
+    });
+
+    // RenderDoc strips VK_KHR_wayland_surface, so switch to X11 (XWayland) when capturing
+    if (std::getenv("ENABLE_VULKAN_RENDERDOC_CAPTURE") != nullptr &&
+        glfwPlatformSupported(GLFW_PLATFORM_X11)) {
+        glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+    }
+
+     if (!glfwInit()) { // start up GLFW
             throw std::runtime_error("Failed to initialize GLFW!");
         }
         //integrating GLFW
