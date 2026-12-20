@@ -181,9 +181,7 @@ private:
     VkDeviceMemory textureImageMemory; // GPU memory backing textureImage
     VkImageView textureImageView; // image view for shaders to sample textureImage
     VkSampler textureSampler; // filtering/wrapping rules for sampling textures
-    VkRenderPass renderPass; // describes color, depth, and MSAA resolve attachments
     VkPipeline graphicsPipeline; // compiled shaders + fixed-function state (rasterizer, depth test, etc.)
-    std::vector<VkFramebuffer> swapChainFramebuffers; // binds attachments to each swapchain image
     VkCommandPool commandPool; // memory pool for allocating command buffers
     VkCommandBuffer commandBuffer; // recorded list of GPU draw commands
     VkSemaphore imageAvailableSemaphore; // GPU signal: swapchain image is ready to draw into
@@ -367,6 +365,10 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     }
 
+    bool hasStencilComponent(VkFormat format){
+        return format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT;
+    }
+
     // Initializes every Vulkan subsystem in dependency order
     void initVulkan(){
         createInstance(); // 1. create Vulkan instance
@@ -376,13 +378,11 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
         createLogicalDevice(); // 5. create logical device & fetch queues
         createSwapChain(); // 6. create screen image swapchain
         createImageViews(); // 7. create views for swapchain images
-        createRenderPass(); // 8. configure color + depth + MSAA resolve render pass
-        createDescriptorSetLayout(); // 9. define shader uniform/texture binding layout
-        createGraphicsPipeline(); // 10. load shaders & build graphics pipeline
-        createColorResources(); // 11. create MSAA color image
-        createDepthResources(); // 12. create MSAA depth image
-        createFramebuffers(); // 13. bind color, depth, and swapchain images into framebuffers
-        createCommandPool(); // 14. create command pool for GPU commands
+        createDescriptorSetLayout(); // 8. define shader uniform/texture binding layout
+        createGraphicsPipeline(); // 9. load shaders & build graphics pipeline
+        createColorResources(); // 10. create MSAA color image
+        createDepthResources(); // 11. create MSAA depth image
+        createCommandPool(); // 12. create command pool for GPU commands
         loadModel(); // 15. parse glTF file and populate vertices/indices + gltfAsset
         createVertexBuffer(); // 16. upload vertices to fast GPU-local memory
         createIndexBuffer(); // 17. upload indices to fast GPU-local memory
@@ -602,7 +602,16 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
             swapChainAdequate = !swapChainSupport.formats.empty() && !swapChainSupport.presentModes.empty(); // need at least one format & present mode
         }
 
-        return indices.isComplete() && extensionsSupported && swapChainAdequate; // this because right now any gpu is fine
+        VkPhysicalDeviceVulkan13Features features13{};
+        features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+
+        VkPhysicalDeviceFeatures2 features2{};
+        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2.pNext = &features13;
+        vkGetPhysicalDeviceFeatures2(device, &features2);
+
+        return indices.isComplete() && extensionsSupported && swapChainAdequate &&
+               features13.dynamicRendering && features13.synchronization2; // require Vulkan 1.3 dynamic rendering & sync2
         //the tutorial was teaching the ways for gpu selection for AAA games which I commented out
     }
 
@@ -628,8 +637,15 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
         }
 
         VkPhysicalDeviceFeatures deviceFeatures{}; // no optional GPU features enabled yet
+
+        VkPhysicalDeviceVulkan13Features features13{};
+        features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        features13.dynamicRendering = VK_TRUE;
+        features13.synchronization2 = VK_TRUE;
+
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        createInfo.pNext = &features13;
         //createInfo.pQueueCreateInfos = &queueCreateInfo;
         //createInfo.queueCreateInfoCount =1;
         createInfo.pEnabledFeatures = &deviceFeatures;
@@ -789,86 +805,6 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
         }
     }
 
-    void createRenderPass(){
-        // 1) the color attachment
-        VkAttachmentDescription colorAttachment{}; //whiteboard manager
-        colorAttachment.format = swapChainImageFormat;
-        colorAttachment.samples = msaaSamples; //msaa
-        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; //wipe it clean before drawing
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; //save it in memory
-        colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        colorAttachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; //new (MSAA images can't be presented directly)
-
-        //The subpass reference( tells the pipeline where to find the whigteboard)
-        VkAttachmentReference colorAttachmentRef{};
-        colorAttachmentRef.attachment = 0; //the index of the attachment array
-        colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-        // 2 The Depth attachment
-        VkAttachmentDescription depthAttachment{};
-        depthAttachment.format = findDepthFormat();
-        depthAttachment.samples = msaaSamples; //msaa
-        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; // reset depth to 1.0 before drawing
-        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; // we dont need to save the depth data after drawing
-        depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        depthAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-        VkAttachmentReference depthAttachmentRef{};
-        depthAttachmentRef.attachment = 1; // index 1 in attachments array
-        depthAttachmentRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-        //The resolve attachment - Actual Swap chain image
-        VkAttachmentDescription colorAttachmentResolve{};
-        colorAttachmentResolve.format = swapChainImageFormat;
-        colorAttachmentResolve.samples = VK_SAMPLE_COUNT_1_BIT; // single-sample image that can be shown on monitor
-        colorAttachmentResolve.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; // gets overwritten by MSAA resolve anyway
-        colorAttachmentResolve.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // store resolved pixels for presentation
-        colorAttachmentResolve.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        colorAttachmentResolve.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        colorAttachmentResolve.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        colorAttachmentResolve.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; // transition directly to presentable layout
-
-        VkAttachmentReference colorAttachmentResolveRef{};
-        colorAttachmentResolveRef.attachment = 2; // index 2 in attachments array
-        colorAttachmentResolveRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-        // 3) The Subpass (A render pass can have multiple steps; we just need one)
-        VkSubpassDescription subpass{};
-        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        subpass.colorAttachmentCount = 1;
-        subpass.pColorAttachments = &colorAttachmentRef; // draw into MSAA color buffer
-        subpass.pDepthStencilAttachment = &depthAttachmentRef; // tells to subpass depth reference
-        subpass.pResolveAttachments = &colorAttachmentResolveRef; // automatically downsample MSAA -> swapchain image
-
-        // 4) Subpass Dependancy
-        VkSubpassDependency dependency{};
-        dependency.srcSubpass = VK_SUBPASS_EXTERNAL; // implicit commands before this render pass
-        dependency.dstSubpass = 0; // our subpass 0
-        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT; // wait for image acquire & previous depth tests
-        dependency.srcAccessMask = 0;
-        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; // allow color & depth writes after wait
-
-        // Bundle them up and create
-        std::array<VkAttachmentDescription, 3> attachments = {colorAttachment, depthAttachment, colorAttachmentResolve}; // changed to 3
-        VkRenderPassCreateInfo renderPassInfo{};
-        renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        renderPassInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
-        renderPassInfo.pAttachments = attachments.data();
-        renderPassInfo.subpassCount = 1;
-        renderPassInfo.pSubpasses = &subpass;
-        renderPassInfo.dependencyCount = 1;
-        renderPassInfo.pDependencies = &dependency;
-
-        if (vkCreateRenderPass(device, &renderPassInfo, nullptr, &renderPass) != VK_SUCCESS){
-            throw std::runtime_error("failed to create render pass!");
-        }
-    }
-
     void createGraphicsPipeline(){
         auto vertshaderCode = readFile(std::string(VULKAN_ENGINE_SHADER_DIR) + "/vert.spv"); // load compiled vertex shader
         auto fragshaderCode = readFile(std::string(VULKAN_ENGINE_SHADER_DIR) + "/frag.spv"); // load compiled fragment shader
@@ -986,8 +922,18 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
             throw std::runtime_error("failed to create pipeline layout!");
         }
 
+        VkFormat colorFormat = swapChainImageFormat;
+        VkFormat depthFormat = findDepthFormat();
+
+        VkPipelineRenderingCreateInfo renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &colorFormat;
+        renderingInfo.depthAttachmentFormat = depthFormat;
+
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.pNext = &renderingInfo;
 
         //Programmable Shaders
         pipelineInfo.stageCount = 2;
@@ -1007,9 +953,9 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
         //pipeline layout
         pipelineInfo.layout = pipelineLayout;
 
-        // render pass
-        pipelineInfo.renderPass = renderPass;
-        pipelineInfo.subpass = 0; //the index of subpass we created
+        // dynamic rendering (no legacy render pass)
+        pipelineInfo.renderPass = VK_NULL_HANDLE;
+        pipelineInfo.subpass = 0;
 
         //optimization
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
@@ -1022,36 +968,6 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
         // Shader modules are only needed during pipeline compilation, so destroy them right away
         vkDestroyShaderModule(device, fragShaderModule, nullptr);
         vkDestroyShaderModule(device, vertShaderModule, nullptr);
-    }
-
-    void createFramebuffers(){
-        swapChainFramebuffers.resize(swapChainImageViews.size());
-
-        for (size_t i = 0; i < swapChainImageViews.size(); i++){
-            /* VkImageView attachments[]={
-                swapChainImageViews[i]
-            };*/
-
-            // New array of 3 attachments (MSAA color, MSAA depth, and single-sample swapchain resolve target)
-            std::array<VkImageView, 3> attachments = {
-                colorImageView, // MSAA color target
-                depthImageView, //Depth (same depth buffer used for every frame )
-                swapChainImageViews[i] //color (resolve target presented to screen)
-            };
-
-            VkFramebufferCreateInfo framebufferInfo{};
-            framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-            framebufferInfo.renderPass = renderPass; // tell it which manager to use
-            framebufferInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
-            framebufferInfo.pAttachments = attachments.data(); //Plug in the image view
-            framebufferInfo.width = swapChainExtent.width;
-            framebufferInfo.height = swapChainExtent.height;
-            framebufferInfo.layers = 1;
-
-            if (vkCreateFramebuffer(device, &framebufferInfo, nullptr, &swapChainFramebuffers[i]) != VK_SUCCESS){
-                throw std::runtime_error("failed to create framebuffer!");
-            }
-        }
     }
 
     // Finds a GPU memory heap index that matches both the buffer's typeFilter and our desired properties (e.g. CPU-visible or GPU-local)
@@ -1253,6 +1169,30 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
         );
 
         endsingleTimeCommands(commandBuffer);
+    }
+
+    void cmdTransitionImage(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect,
+        VkImageLayout oldLayout, VkImageLayout newLayout,
+        VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+        VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess){
+        VkImageMemoryBarrier2 barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        barrier.srcStageMask = srcStage;
+        barrier.srcAccessMask = srcAccess;
+        barrier.dstStageMask = dstStage;
+        barrier.dstAccessMask = dstAccess;
+        barrier.oldLayout = oldLayout;
+        barrier.newLayout = newLayout;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image;
+        barrier.subresourceRange = {aspect, 0, 1, 0, 1};
+
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(cmd, &dep);
     }
 
     // Copies raw RGBA pixel bytes from a staging buffer into mip level 0 of a VkImage
@@ -1909,29 +1849,57 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
             throw std::runtime_error("failed to begin recording command buffer ");
         }
 
-        //Start the render pass (The Whiteboard Manager)
-        VkRenderPassBeginInfo renderPassInfo{};
-        renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        renderPassInfo.renderPass = renderPass;
-        renderPassInfo.framebuffer = swapChainFramebuffers[imageIndex];
-        renderPassInfo.renderArea.offset = {0, 0};
-        renderPassInfo.renderArea.extent = swapChainExtent;
+        // --- Before rendering: move images into attachment layouts ---
+        const auto COLOR_OUT = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        const auto DEPTH_STAGES = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 
-        //Set background color to black
-        /* VkClearValue clearColor = {{{0.0f,0.0f,0.0f,1.0f}}};
-        renderPassInfo.clearValueCount = 1;
-        renderPassInfo.pClearValues = &clearColor;*/ //old
+        VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (hasStencilComponent(findDepthFormat())){
+            depthAspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
 
-        // clear value for color and clear value for depth
-        std::array<VkClearValue, 2> clearValues{};
-        clearValues[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}}; // clear background to black
-        clearValues[1].depthStencil = {1.0f, 0}; // 1 is absolute furthest depth
+        cmdTransitionImage(commandBuffer, swapChainImages[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            COLOR_OUT, 0, COLOR_OUT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-        renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues.size());
-        renderPassInfo.pClearValues = clearValues.data();
+        cmdTransitionImage(commandBuffer, colorImage, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            COLOR_OUT, 0, COLOR_OUT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-        //this is a command being written to the buffer , not executed immediately
-        vkCmdBeginRenderPass(commandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+        cmdTransitionImage(commandBuffer, depthImage, depthAspect,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            DEPTH_STAGES, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            DEPTH_STAGES, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+
+        // --- Describe the attachments ---
+        VkRenderingAttachmentInfo colorAtt{};
+        colorAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        colorAtt.imageView = colorImageView;                         // MSAA target
+        colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAtt.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;          // MSAA -> swapchain
+        colorAtt.resolveImageView = swapChainImageViews[imageIndex];
+        colorAtt.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;         // only the resolved image matters
+        colorAtt.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+
+        VkRenderingAttachmentInfo depthAtt{};
+        depthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depthAtt.imageView = depthImageView;
+        depthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        depthAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depthAtt.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depthAtt.clearValue.depthStencil = {1.0f, 0};
+
+        VkRenderingInfo renderInfo{};
+        renderInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        renderInfo.renderArea = {{0, 0}, swapChainExtent};
+        renderInfo.layerCount = 1;
+        renderInfo.colorAttachmentCount = 1;
+        renderInfo.pColorAttachments = &colorAtt;
+        renderInfo.pDepthAttachment = &depthAtt;
+
+        vkCmdBeginRendering(commandBuffer, &renderInfo);
 
         //Bind Graphics Pipeline
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
@@ -1963,7 +1931,13 @@ float lastFrameTime = 0.0f; // timestamp of the previous frame
 
         vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0); // drawing our 3D model
 
-        vkCmdEndRenderPass(commandBuffer); //finish render pass
+        vkCmdEndRendering(commandBuffer);
+
+        // --- After rendering: make the swapchain image presentable ---
+        cmdTransitionImage(commandBuffer, swapChainImages[imageIndex], VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            COLOR_OUT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0);
 
         if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS){
             throw std::runtime_error("failed to record command buffer");
@@ -2180,7 +2154,7 @@ void processInput() {
         appInfo.applicationVersion = VK_MAKE_VERSION(1, 0, 0);
         appInfo.pEngineName = "No Engine";
         appInfo.engineVersion = VK_MAKE_VERSION(1, 0, 0);
-        appInfo.apiVersion = VK_API_VERSION_1_0;
+        appInfo.apiVersion = VK_API_VERSION_1_3;
 
         VkInstanceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -2228,9 +2202,6 @@ void processInput() {
         vkDestroyImage(device, depthImage, nullptr); // destroy depth image
         vkFreeMemory(device, depthImageMemory, nullptr); // free depth memory
 
-        for (auto framebuffer : swapChainFramebuffers){
-            vkDestroyFramebuffer(device, framebuffer, nullptr);
-        }
         for (auto imageView : swapChainImageViews){
             vkDestroyImageView(device, imageView, nullptr);
         }
@@ -2255,7 +2226,6 @@ void processInput() {
         createImageViews();
         createColorResources();
         createDepthResources();
-        createFramebuffers();
     }
 
     void cleanup(){
@@ -2292,11 +2262,10 @@ void processInput() {
         vkFreeMemory(device, indexBufferMemory, nullptr);
         vkFreeMemory(device, vertexBufferMemory, nullptr);
 
-        // Destroy pipeline, descriptor layout, render pass, and logical device
+        // Destroy pipeline, descriptor layout, and logical device
         vkDestroyPipeline(device, graphicsPipeline, nullptr);
         vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
         vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-        vkDestroyRenderPass(device, renderPass, nullptr);
         vkDestroyDevice(device, nullptr); // uncommented so validation layers stay happy on exit
 
         /*vkDestroySwapchainKHR(device, swapChain, nullptr);
